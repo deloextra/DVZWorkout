@@ -880,6 +880,10 @@ input,textarea{-webkit-user-select:text;user-select:text;}
    ====================================================================== */
 const SUPABASE_URL = "https://jdsiobysyrjwcnfyccsk.supabase.co";
 const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Impkc2lvYnlzeXJqd2NuZnljY3NrIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODQxOTQxNTksImV4cCI6MjA5OTc3MDE1OX0.Dv_vQext-FNdW-SWJFA2l-GBohWwqhADK4gQazHVF-s";
+/* Recap AI in pausa: richiede credito attivo sull'account Anthropic (Plans & Billing).
+   Rimetti a true quando è pronto per riattivarlo. */
+const AI_FEATURES_ENABLED = false;
+
 /* Edge Function che fa da proxy verso l'API Anthropic (vedi supabase/functions/claude-proxy) */
 const CLAUDE_PROXY_URL = SUPABASE_URL + "/functions/v1/claude-proxy";
 async function callClaude(body){
@@ -1182,6 +1186,7 @@ function summarizeDayForRecap(week, day){
 }
 
 async function generateRecap(week, day){
+  if(!AI_FEATURES_ENABLED) return; // recap AI in pausa: richiede credito API attivo
   const current = summarizeDayForRecap(week, day);
   if(!current) return;
   const prevWeek = week - 1;
@@ -1197,7 +1202,7 @@ Confronta i carichi/volume con la settimana precedente se disponibili, altriment
 
   try{
     const data = await callClaude({
-      model: "claude-sonnet-4-6",
+      model: "claude-sonnet-5",
       max_tokens: 300,
       messages: [{ role: "user", content: prompt }]
     });
@@ -1635,10 +1640,13 @@ function measureTabbar(){
     return { left: r.left - segRect.left, width: r.width };
   });
 }
-function renderTabThumb(){
+function renderTabThumb(retries){
   const idx = tabOrder.indexOf(currentView);
   const m = measureTabbar()[idx];
-  if(!m.width) return;
+  if(!m.width){
+    if((retries||0) < 5) requestAnimationFrame(()=> renderTabThumb((retries||0)+1));
+    return;
+  }
   tabThumb.style.width = m.width + "px";
   tabThumb.style.transform = `translateX(${m.left}px)`;
 }
@@ -1806,7 +1814,7 @@ function renderProgressView(){
       <div class="hist-recap">
         <div class="hist-recap-score">${s.recap_score}/10</div>
         <div class="hist-recap-text">${s.recap_text}</div>
-      </div>` : (i===0 ? `<div class="hist-recap loading"><div class="hist-recap-score">--</div><div class="hist-recap-text">Genero il recap…</div></div>` : '')}`;
+      </div>` : ''}`;
     list.appendChild(el);
   });
   requestAnimationFrame(()=>{ list.style.opacity = "1"; });
@@ -2043,6 +2051,25 @@ function libSheetMarkup(ex, name, steps, translating){
     </div>`;
 }
 
+/* Traduzione gratuita en->it tramite MyMemory (servizio pubblico, nessuna chiave richiesta).
+   Non è un AI: è un servizio di traduzione automatica classico, quindi qualità un po' più
+   grezza rispetto a Claude ma senza nessun costo. */
+async function translateOneFree(text){
+  if(!text) return text;
+  const url = "https://api.mymemory.translated.net/get?q=" + encodeURIComponent(text) + "&langpair=en|it";
+  const res = await fetch(url);
+  const data = await res.json();
+  return (data && data.responseData && data.responseData.translatedText) ? data.responseData.translatedText : text;
+}
+async function translateExerciseFree(ex){
+  const name_it = await translateOneFree(ex.name);
+  const instructions_it = [];
+  for(const line of (ex.instructions || [])){
+    instructions_it.push(await translateOneFree(line)); // una alla volta: il servizio gratuito ha limiti di frequenza
+  }
+  return {name_it, instructions_it};
+}
+
 async function openLibSheet(ex){
   const cached = libTransCache[ex.id];
   libSheetBody.innerHTML = libSheetMarkup(ex, cached ? cached.name_it : ex.name, cached ? cached.instructions_it : null, !cached);
@@ -2067,21 +2094,9 @@ async function openLibSheet(ex){
     }catch(err){ console.error("lookup traduzione fallito:", err); }
   }
 
-  // 2) nessuna cache: traduci al volo con l'API e salva per la prossima volta
+  // 2) nessuna cache: traduci con un servizio gratuito (MyMemory) e salva per la prossima volta
   try{
-    const prompt = `Traduci in italiano corrente, tono chiaro da app fitness, il nome e i passaggi di esecuzione di questo esercizio.
-Nome originale: ${ex.name}
-Passaggi originali: ${JSON.stringify(ex.instructions||[])}
-Rispondi SOLO con un oggetto JSON, senza markdown, con questo formato esatto:
-{"name_it": "nome tradotto", "instructions_it": ["passaggio 1", "passaggio 2", ...]}`;
-    const data = await callClaude({
-      model: "claude-sonnet-4-6",
-      max_tokens: 1000,
-      messages: [{ role: "user", content: prompt }]
-    });
-    const raw = (data.content || []).map(c=> c.text || "").join("");
-    const clean = raw.replace(/```json|```/g, "").trim();
-    const parsed = JSON.parse(clean);
+    const parsed = await translateExerciseFree(ex);
     libTransCache[ex.id] = {name_it:parsed.name_it, instructions_it:parsed.instructions_it};
     if(libSheet.classList.contains("open")){
       libSheetBody.innerHTML = libSheetMarkup(ex, parsed.name_it, parsed.instructions_it, false);
@@ -2178,6 +2193,7 @@ async function init(){
     const active = weekScroll.querySelector(".week-btn.active");
     if(active) active.scrollIntoView({inline:"center", block:"nearest"});
     positionWeekThumb();
+    renderTabThumb();
   },80);
 }
 init();
