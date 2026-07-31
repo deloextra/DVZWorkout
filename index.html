@@ -547,7 +547,12 @@ input,textarea{-webkit-user-select:text;user-select:text;}
 .lib-steps li:last-child{margin-bottom:0;}
 .lib-steps li::before{content:counter(step);flex:0 0 auto;width:21px;height:21px;border-radius:50%;background:var(--accent);
   color:#06210F;font-size:11px;font-weight:800;display:flex;align-items:center;justify-content:center;margin-top:1px;}
-.lib-loading{text-align:center;padding:50px 20px;color:var(--text-2);font-size:14px;}
+.lib-alt-list{display:flex;flex-direction:column;gap:8px;}
+.lib-alt-row{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;
+  background:var(--bg-elevated);border:1px solid var(--border);border-radius:12px;padding:10px 12px;
+  transition:transform .15s var(--ease-spring),background .15s;}
+.lib-alt-row:active{transform:scale(.97);background:var(--accent-dim);}
+.lib-alt-name{font-size:13.5px;font-weight:650;color:var(--text);text-align:left;}
 .lib-spinner{width:24px;height:24px;margin:0 auto 12px;border:3px solid var(--border);border-top-color:var(--accent);border-radius:50%;animation:libSpin .8s linear infinite;}
 @keyframes libSpin{to{transform:rotate(360deg);}}
 
@@ -1170,52 +1175,58 @@ async function persistRecap(week,day,text,score){
   }, {onConflict:"week,day"});
 }
 
-/* Riassume le serie svolte in un giorno in un formato leggibile per il prompt */
-function summarizeDayForRecap(week, day){
+/* Calcola il volume totale (peso x rip, sommato su tutte le serie) e il peso massimo per esercizio */
+function computeDayVolume(week, day){
   const wd = weeksData[week]; if(!wd) return null;
   const exs = wd.days[day];
   const prog = store.progress[progressKey(week,day)] || {};
   if(!prog.completed) return null;
-  const lines = exs.map((e,i)=>{
+  let totalVolume = 0;
+  const perExercise = {};
+  exs.forEach((e,i)=>{
+    if(e.cardio) return;
     const entry = prog[i];
-    if(!entry || !entry.sets || e.cardio) return `${e.name}: --`;
-    const setsTxt = entry.sets.map(s=> `${s.weight}kg×${s.reps}`).join(", ");
-    return `${e.name}: ${setsTxt}`;
+    if(!entry || !entry.sets || !entry.sets.length) return;
+    let vol = 0, maxW = 0;
+    entry.sets.forEach(s=>{
+      vol += (s.weight||0) * (s.reps||0);
+      if((s.weight||0) > maxW) maxW = s.weight;
+    });
+    totalVolume += vol;
+    perExercise[e.name] = {volume: vol, maxWeight: maxW};
   });
-  return lines.join("\n");
+  return {totalVolume, perExercise};
 }
 
-async function generateRecap(week, day){
-  if(!AI_FEATURES_ENABLED) return; // recap AI in pausa: richiede credito API attivo
-  const current = summarizeDayForRecap(week, day);
-  if(!current) return;
-  const prevWeek = week - 1;
-  const previous = prevWeek>=1 ? summarizeDayForRecap(prevWeek, day) : null;
+/* Recap gratuito calcolato in locale (nessuna chiamata AI): confronta il volume di oggi
+   con la stessa sessione della settimana precedente e genera un breve commento + un voto. */
+function generateRecap(week, day){
+  const cur = computeDayVolume(week, day);
+  if(!cur) return;
+  const prev = week > 1 ? computeDayVolume(week - 1, day) : null;
 
-  const prompt = `Sei un personal trainer che scrive un breve recap di un allenamento appena concluso, in italiano, tono diretto e incoraggiante da app fitness.
-Giorno ${day} - Settimana ${week}, esercizi svolti (peso in kg × ripetizioni per ogni serie):
-${current}
-${previous ? `\nStesso giorno la settimana precedente (Settimana ${prevWeek}):\n${previous}` : "\n(Nessun dato della settimana precedente per confronto: valuta solo la sessione di oggi)"}
-
-Confronta i carichi/volume con la settimana precedente se disponibili, altrimenti commenta la sessione di oggi. Rispondi SOLO con un oggetto JSON, senza markdown, con questo formato esatto:
-{"text": "due righe di commento, massimo 220 caratteri totali", "score": <numero intero da 1 a 10>}`;
-
-  try{
-    const data = await callClaude({
-      model: "claude-sonnet-5",
-      max_tokens: 300,
-      messages: [{ role: "user", content: prompt }]
+  let text, score;
+  if(!prev || prev.totalVolume === 0){
+    score = 7;
+    text = "Prima sessione registrata per questo giorno: da qui in poi confronterò i tuoi progressi settimana per settimana.";
+  } else {
+    const pct = ((cur.totalVolume - prev.totalVolume) / prev.totalVolume) * 100;
+    let bestName = null, bestDelta = -Infinity;
+    Object.keys(cur.perExercise).forEach(name=>{
+      const c = cur.perExercise[name], p = prev.perExercise[name];
+      if(p){ const d = c.maxWeight - p.maxWeight; if(d > bestDelta){ bestDelta = d; bestName = name; } }
     });
-    const raw = (data.content || []).map(c => c.text || "").join("");
-    const clean = raw.replace(/```json|```/g, "").trim();
-    const parsed = JSON.parse(clean);
-    await persistRecap(week, day, parsed.text, parsed.score);
-    const sess = store.sessions.find(s=> s.week===week && s.day===day);
-    if(sess){ sess.recap_text = parsed.text; sess.recap_score = parsed.score; }
-    if(currentView==="progress") renderProgressView();
-  }catch(err){
-    console.error("generateRecap error:", err);
+    const dir = pct >= 0 ? "aumentato" : "diminuito";
+    text = `Volume totale ${dir} del ${Math.abs(Math.round(pct))}% rispetto alla settimana scorsa.`;
+    if(bestName && bestDelta > 0) text += ` ${bestName} in progresso (+${bestDelta}kg).`;
+    else if(bestName && bestDelta < 0) text += ` ${bestName} in calo, valuta un po' di recupero.`;
+    score = Math.max(1, Math.min(10, Math.round(5 + pct/6)));
   }
+
+  persistRecap(week, day, text, score);
+  const sess = store.sessions.find(s=> s.week===week && s.day===day);
+  if(sess){ sess.recap_text = text; sess.recap_score = score; }
+  if(currentView==="progress") renderProgressView();
 }
 
 async function resetAllData(){
@@ -1955,12 +1966,45 @@ function buildLibChips(){
   });
 }
 
+const LIB_SEARCH_IT_EN = {
+  "squat":"squat","affondo":"lunge","affondi":"lunge","stacco":"deadlift","stacco da terra":"deadlift",
+  "panca":"bench","panca piana":"flat bench","panca inclinata":"incline bench","panca reclinata":"decline bench",
+  "distensioni":"press","distensione":"press","spinte":"press","spinta":"press",
+  "trazioni":"pull up","trazione":"pull up","rematore":"row","vogatore":"row",
+  "addominali":"crunch","addominale":"crunch","plank":"plank","crunch":"crunch","sit up":"sit up","sit-up":"sit up",
+  "curl":"curl","alzate laterali":"lateral raise","alzate frontali":"front raise","croci":"fly","aperture":"fly",
+  "pulley":"cable","lat machine":"lat pulldown","lat":"lat pulldown",
+  "leg press":"leg press","leg extension":"leg extension","leg curl":"leg curl","gambe":"leg",
+  "polpacci":"calf","polpaccio":"calf","glutei":"glute","gluteo":"glute","ponte":"bridge","hip thrust":"hip thrust",
+  "corda":"jump rope","salto con la corda":"jump rope",
+  "cyclette":"bike","bici":"bike","tapis roulant":"treadmill","tapis":"treadmill","tappeto":"treadmill",
+  "ellittica":"elliptical","vogatore indoor":"row","step":"step","scale":"stair","scalino":"step","stepper":"stepper",
+  "corsa":"run","camminata":"walk","nuoto":"swim","salto":"jump",
+  "bicipiti":"biceps","bicipite":"biceps","tricipiti":"triceps","tricipite":"triceps",
+  "spalle":"shoulder","spalla":"shoulder","pettorali":"chest","petto":"chest",
+  "dorsali":"lat","dorso":"back","schiena":"back","trapezio":"trap","trapezi":"trap",
+  "avambracci":"forearm","avambraccio":"forearm","adduttori":"adductor","abduttori":"abductor",
+  "femorali":"hamstring","quadricipiti":"quad","polso":"wrist","collo":"neck",
+  "kettlebell":"kettlebell","manubri":"dumbbell","manubrio":"dumbbell","bilanciere":"barbell",
+  "cavi":"cable","cavo":"cable","elastici":"band","elastico":"band","corpo libero":"bodyweight",
+  "macchina":"machine","fitball":"exercise ball","palla medica":"medicine ball","palla":"ball"
+};
+
 function libFiltered(){
   let out = LIB_ALL;
   if(libActiveMuscle!=="tutti") out = out.filter(e=> e.primaryMuscles.includes(libActiveMuscle));
   if(libQuery){
-    const q = libQuery.toLowerCase();
-    out = out.filter(e=> e.name.toLowerCase().includes(q));
+    const q = libQuery.toLowerCase().trim();
+    const qEn = LIB_SEARCH_IT_EN[q] || null;
+    const tokenEn = q.split(/\s+/).filter(Boolean).map(t=> LIB_SEARCH_IT_EN[t] || null).filter(Boolean);
+    out = out.filter(e=>{
+      const nameEn = e.name.toLowerCase();
+      const cached = libTransCache[e.id];
+      const nameIt = cached ? (cached.name_it||"").toLowerCase() : "";
+      if(nameEn.includes(q) || nameIt.includes(q)) return true;
+      if(qEn && nameEn.includes(qEn)) return true;
+      return tokenEn.some(t=> nameEn.includes(t));
+    });
   }
   return out;
 }
@@ -2022,6 +2066,28 @@ const libSheetBackdrop = document.getElementById("libSheetBackdrop");
 const libSheet = document.getElementById("libSheet");
 const libSheetBody = document.getElementById("libSheetBody");
 
+/* ---------- Alternative: trova esercizi simili per sostituire uno con l'altro ---------- */
+function libSimilarity(a,b){
+  let score = 0;
+  if(a.category===b.category) score += 3;
+  if(a.equipment===b.equipment) score += 1;
+  if(a.force && a.force===b.force) score += 1;
+  const bPri = new Set(b.primaryMuscles||[]);
+  (a.primaryMuscles||[]).forEach(m=>{ if(bPri.has(m)) score += 2; });
+  const bSec = new Set(b.secondaryMuscles||[]);
+  (a.secondaryMuscles||[]).forEach(m=>{ if(bSec.has(m)) score += 1; });
+  return score;
+}
+function libFindAlternatives(ex, n){
+  return LIB_ALL
+    .filter(e=> e.id!==ex.id)
+    .map(e=> ({e, score: libSimilarity(ex,e)}))
+    .filter(x=> x.score>0)
+    .sort((a,b)=> b.score-a.score)
+    .slice(0, n||5)
+    .map(x=> x.e);
+}
+
 function libSheetMarkup(ex, name, steps, translating){
   const col = LIB_LEVEL_COLOR[ex.level] || "var(--text-2)";
   const primaryTags = ex.primaryMuscles.map(m=> `<span class="lib-muscle-tag primary">${libMuscleIt(m)}</span>`).join("");
@@ -2032,6 +2098,22 @@ function libSheetMarkup(ex, name, steps, translating){
   const stepsHtml = translating
     ? `<div class="lib-loading" style="padding:20px 0"><div class="lib-spinner"></div>Traduco l'esecuzione…</div>`
     : `<ol class="lib-steps">${(steps||[]).map(s=>`<li>${s}</li>`).join("") || "<li>Nessuna istruzione disponibile.</li>"}</ol>`;
+  const alternatives = libFindAlternatives(ex, 5);
+  const altHtml = alternatives.length ? `
+    <div class="lib-card">
+      <div class="lib-card-label">Puoi sostituirlo con</div>
+      <div class="lib-alt-list">
+        ${alternatives.map(a=>{
+          const cachedA = libTransCache[a.id];
+          const nameA = cachedA ? cachedA.name_it : a.name;
+          const colA = LIB_LEVEL_COLOR[a.level] || "var(--text-2)";
+          return `<button class="lib-alt-row" data-id="${a.id}">
+            <span class="lib-alt-name">${nameA}</span>
+            <span class="lib-row-badge" style="background:${colA}">${libLevelIt(a.level)}</span>
+          </button>`;
+        }).join("")}
+      </div>
+    </div>` : "";
   return `
     ${hero ? `<img class="lib-hero" id="libHeroImg" src="${hero}">` : ''}
     ${thumbs}
@@ -2048,7 +2130,8 @@ function libSheetMarkup(ex, name, steps, translating){
     <div class="lib-card">
       <div class="lib-card-label">Esecuzione</div>
       ${stepsHtml}
-    </div>`;
+    </div>
+    ${altHtml}`;
 }
 
 /* Traduzione gratuita en->it tramite MyMemory (servizio pubblico, nessuna chiave richiesta).
@@ -2123,6 +2206,12 @@ function bindLibThumbClicks(){
       libSheetBody.querySelectorAll(".lib-img-row img").forEach(i=> i.classList.remove("sel"));
       img.classList.add("sel");
       if(heroImg) heroImg.src = img.src;
+    });
+  });
+  libSheetBody.querySelectorAll(".lib-alt-row").forEach(btn=>{
+    btn.addEventListener("click", ()=>{
+      const alt = LIB_ALL.find(x=> x.id===btn.dataset.id);
+      if(alt) openLibSheet(alt);
     });
   });
 }
